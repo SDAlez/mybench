@@ -25,9 +25,28 @@ arch_flags=
 for a in $ARCHS; do arch_flags="$arch_flags -arch $a"; done
 # Universal build in one pass (clang accepts several -arch; libusb has no arch-specific code
 # paths on macOS). --disable-dependency-tracking is required with multiple -arch flags.
+#
+# ac_cv_func_pipe2=no: configure's link test finds pipe2() whenever the SDK declares it (macOS 27
+# SDK and later), whatever the deployment target. libusb then calls pipe2() unconditionally in
+# libusb_init_context, weak-linked, so on an older macOS (e.g. 26.x) the call jumps to address 0
+# and every app that initialises libusb crashes at start. Without HAVE_PIPE2 libusb uses
+# pipe() + fcntl(FD_CLOEXEC), which every macOS has.
 ./configure --prefix="$prefix" --disable-static --disable-dependency-tracking \
+    ac_cv_func_pipe2=no \
     CFLAGS="-O2 $arch_flags -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
     LDFLAGS="$arch_flags -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
 make -j"$(sysctl -n hw.ncpu)"
 make install
-lipo -info "$prefix/lib/libusb-1.0.0.dylib"
+dylib="$prefix/lib/libusb-1.0.0.dylib"
+lipo -info "$dylib"
+
+# A weak import is a symbol newer than MACOSX_DEPLOYMENT_TARGET that libusb calls without a
+# runtime availability check (configure tests only that it links): it is NULL on older macOS and
+# crashes there. Fail the build rather than ship such a dylib.
+weak=$(nm -m "$dylib" | grep '(undefined) weak external' || true)
+if [ -n "$weak" ]; then
+    echo "error: $dylib weak-imports symbols missing before macOS $MACOSX_DEPLOYMENT_TARGET:" >&2
+    echo "$weak" >&2
+    echo "Disable them in configure (ac_cv_func_<name>=no) or raise MACOSX_DEPLOYMENT_TARGET." >&2
+    exit 1
+fi
